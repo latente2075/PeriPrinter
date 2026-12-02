@@ -183,4 +183,4 @@ false positives. `peripage_dither.py` must be next to `peripage_gui.py` when bui
 
 ## License
 
-Not chosen yet. Add a `LICENSE` file (for example MIT) before publishing.
+CC0 1.0 Universal
