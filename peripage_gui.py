@@ -5,7 +5,9 @@ Peripage Print: a small GUI to print photos on the Peripage A6+.
 
 Scegli le foto, la porta COM (la COM virtuale del Bluetooth), il metodo di dithering (o line art
 senza dithering per i disegni), il gamma e la concentration; puoi ruotare di 90 gradi le foto
-rettangolari. Il programma ridimensiona a 640 punti, fa il dithering e invia i dati.
+rettangolari e ritagliare la foto in anteprima (trascinando il rettangolo di selezione, anche con
+proporzioni fisse). Ritaglio, rotazione e modifiche all'elenco si annullano con Undo (Ctrl+Z) e si
+ripristinano con Redo (Ctrl+Y). Il programma ridimensiona a 640 punti, fa il dithering e invia i dati.
 L'interfaccia e' in italiano o in inglese (selettore "Lingua / Language").
 Usa peripage_dither.py (deve stare nella stessa cartella).
 
@@ -21,13 +23,14 @@ import locale
 import os
 import queue
 import re
+import tempfile
 import threading
 import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 import numpy as np
-from PIL import Image, ImageTk
+from PIL import Image, ImageOps, ImageTk
 from serial.tools import list_ports
 
 try:  # trascinamento dei file sulla finestra (pip install tkinterdnd2); senza, l'app funziona lo stesso
@@ -55,6 +58,10 @@ IMAGE_EXT = "*.png *.jpg *.jpeg *.bmp *.tif *.tiff *.webp"
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp", ".gif")
 LOW_BATTERY = 15
 LANGS = {"it": "Italiano", "en": "English"}
+UNDO_LIMIT = 50                  # modifiche annullabili tenute in memoria
+# proporzioni del ritaglio: (etichetta, larghezza/altezza oppure None = libero)
+CROP_ASPECTS = [("crop_free", None), ("1:1", 1.0), ("4:5", 4 / 5), ("3:4", 3 / 4), ("2:3", 2 / 3),
+                ("3:2", 3 / 2), ("4:3", 4 / 3), ("16:9", 16 / 9)]
 
 # ---------------------------------------------------------------- testi / texts
 STRINGS = {
@@ -91,6 +98,21 @@ STRINGS = {
                    "Con il Bluetooth compaiono spesso due porte: usa quella che risponde a «Stato stampante».",
         "width": "Larghezza (punti) (?)", "ruler": "Stampa righello di prova", "ruler_name": "righello di prova",
         "photos": "Foto", "add": "Aggiungi…", "remove": "Rimuovi", "clear": "Svuota",
+        "crop": "Ritaglia…", "undo": "↶ Undo", "redo": "↷ Redo", "cropped": "ritaglio",
+        "crop_title": "Ritaglio: {name}", "crop_apply": "Applica ritaglio", "crop_all": "Foto intera",
+        "crop_aspect": "Proporzioni", "crop_free": "libero",
+        "crop_hint": "Trascina per selezionare; trascina dentro per spostare, sui bordi o sugli angoli per "
+                     "ridimensionare. Frecce: sposta (Maiusc = 10 px). Invio o doppio clic: applica. Esc: annulla.",
+        "crop_info": "Selezione: {w}×{h} px ({p}% dell'area)",
+        "crop_done": "Ritaglio applicato a {name}.", "crop_removed": "Ritaglio rimosso da {name}.",
+        "crop_error": "Impossibile aprire la foto per il ritaglio: {msg}",
+        "undo_done": "Modifica annullata.", "redo_done": "Modifica ripristinata.",
+        "tip_crop": "Ritaglia la foto in anteprima: viene stampata solo la parte selezionata, ingrandita a "
+                    "tutta la larghezza della carta. Il file originale non viene toccato; «Foto intera» "
+                    "seguito da «Applica ritaglio» rimuove il ritaglio.",
+        "tip_undo": "Annulla l'ultima modifica (Ctrl+Z): ritaglio, rotazione, aggiunta, rimozione o "
+                    "svuotamento dell'elenco. Le impostazioni (gamma, dithering…) non sono incluse.",
+        "tip_redo": "Ripristina la modifica annullata con Undo (Ctrl+Y).",
         "settings": "Impostazioni", "com": "Porta COM", "dither": "Dithering (?)", "threshold": "Soglia (?)",
         "gamma": "Gamma (?)", "conc": "Concentrazione (?)", "language": "Lingua / Language",
         "print": "Stampa", "print_1": "Stampa (1 foto)", "print_n": "Stampa ({n} foto)", "cancel": "Annulla",
@@ -176,6 +198,21 @@ STRINGS = {
                    "With Bluetooth there are often two ports: use the one that answers to \"Printer status\".",
         "width": "Width (dots) (?)", "ruler": "Print test ruler", "ruler_name": "test ruler",
         "photos": "Photos", "add": "Add…", "remove": "Remove", "clear": "Clear",
+        "crop": "Crop…", "undo": "↶ Undo", "redo": "↷ Redo", "cropped": "cropped",
+        "crop_title": "Crop: {name}", "crop_apply": "Apply crop", "crop_all": "Whole photo",
+        "crop_aspect": "Aspect ratio", "crop_free": "free",
+        "crop_hint": "Drag to select; drag inside to move, on the edges or corners to resize. "
+                     "Arrow keys: move (Shift = 10 px). Enter or double-click: apply. Esc: cancel.",
+        "crop_info": "Selection: {w}×{h} px ({p}% of the area)",
+        "crop_done": "Crop applied to {name}.", "crop_removed": "Crop removed from {name}.",
+        "crop_error": "Cannot open the photo for cropping: {msg}",
+        "undo_done": "Change undone.", "redo_done": "Change redone.",
+        "tip_crop": "Crops the previewed photo: only the selected part is printed, enlarged to the full "
+                    "paper width. The original file is untouched; \"Whole photo\" followed by \"Apply crop\" "
+                    "removes the crop.",
+        "tip_undo": "Undoes the last change (Ctrl+Z): crop, rotation, adding, removing or clearing the "
+                    "list. Settings (gamma, dithering…) are not included.",
+        "tip_redo": "Redoes the change undone with Undo (Ctrl+Y).",
         "settings": "Settings", "com": "COM port", "dither": "Dithering (?)", "threshold": "Threshold (?)",
         "gamma": "Gamma (?)", "conc": "Concentration (?)", "language": "Lingua / Language",
         "print": "Print", "print_1": "Print (1 photo)", "print_n": "Print ({n} photos)", "cancel": "Cancel",
@@ -269,12 +306,86 @@ def save_settings(data: dict):
         pass
 
 
+def rotate_rect(rect, deg: int):
+    """Rettangolo (sinistra, alto, destra, basso) in frazioni 0–1, ruotato di `deg` gradi in senso orario.
+
+    Serve a passare dalle coordinate della foto originale a quelle della foto ruotata (e viceversa
+    con -deg): il ritaglio e' memorizzato nelle coordinate originali, cosi' resta sulla stessa parte
+    della foto anche se poi la ruoti."""
+    left, top, right, bottom = rect
+    deg %= 360
+    if deg == 90:
+        return (1 - bottom, left, 1 - top, right)
+    if deg == 180:
+        return (1 - right, 1 - bottom, 1 - left, 1 - top)
+    if deg == 270:
+        return (top, 1 - right, bottom, 1 - left)
+    return (left, top, right, bottom)
+
+
+_crop_cache = {}                 # (percorso, mtime, dimensione, ritaglio) -> file temporaneo ritagliato
+_crop_lock = threading.Lock()
+
+
+def cropped_temp(path: str, crop) -> str:
+    """File temporaneo con la sola parte ritagliata della foto (a piena risoluzione).
+
+    Il ritaglio avviene prima del ridimensionamento, cosi' la parte scelta viene ingrandita a tutta
+    la larghezza della carta. Il file e' in cache: l'anteprima lo riusa a ogni regolazione.
+    Le coordinate sono quelle della foto raddrizzata secondo l'EXIF, come nella finestra di ritaglio."""
+    st = os.stat(path)
+    key = (os.path.abspath(path), st.st_mtime_ns, st.st_size, tuple(round(v, 4) for v in crop))
+    with _crop_lock:
+        cached = _crop_cache.get(key)
+        if cached and os.path.isfile(cached):
+            return cached
+        with Image.open(path) as img:
+            img = ImageOps.exif_transpose(img)
+            w, h = img.size
+            box = (max(0, min(w - 1, round(crop[0] * w))), max(0, min(h - 1, round(crop[1] * h))),
+                   max(1, min(w, round(crop[2] * w))), max(1, min(h, round(crop[3] * h))))
+            if box[2] <= box[0]:
+                box = (box[0], box[1], box[0] + 1, box[3])
+            if box[3] <= box[1]:
+                box = (box[0], box[1], box[2], box[1] + 1)
+            icc = img.info.get("icc_profile")
+            img = img.crop(box)
+            if img.mode in ("RGBA", "LA", "PA") or (img.mode == "P" and "transparency" in img.info):
+                img = img.convert("RGBA")
+                img = Image.alpha_composite(Image.new("RGBA", img.size, (255, 255, 255, 255)), img)
+            if img.mode not in ("L", "RGB"):
+                img = img.convert("RGB")
+            fd, tmp = tempfile.mkstemp(prefix="peripage_crop_", suffix=".png")
+            os.close(fd)
+            try:
+                img.save(tmp, "PNG", compress_level=1, icc_profile=icc)
+            except Exception:
+                os.unlink(tmp)
+                raise
+        _crop_cache[key] = tmp
+        return tmp
+
+
+def cleanup_crop_cache():
+    """Cancella i file temporanei dei ritagli (alla chiusura; quelli in uso restano, li pulisce il sistema)."""
+    with _crop_lock:
+        for tmp in _crop_cache.values():
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        _crop_cache.clear()
+
+
 def render(path: str, method: str, gamma: float, threshold: int = DEFAULT_THRESHOLD, rotate: int = 0,
-           width: int = DEFAULT_WIDTH, adjust=(0, 0.0, 0.0)):
+           width: int = DEFAULT_WIDTH, adjust=(0, 0.0, 0.0), crop=None):
     """Ritorna (gray, burn): toni di grigio dopo le regolazioni e punti da stampare.
 
-    adjust = (nitidezza %, contrasto locale, auto-contrasto %)."""
+    adjust = (nitidezza %, contrasto locale, auto-contrasto %).
+    crop = (sinistra, alto, destra, basso) in frazioni 0–1 della foto originale, oppure None."""
     sharpen, clarity, autoc = adjust
+    if crop:
+        path = cropped_temp(path, crop)
     if method == LINEART:  # nessun dithering e nessun gamma: solo soglia
         gray = pd.load_gray(path, width, 1.0, autoc, sharpen, clarity, rotate)
         return gray, pd.dither_gray(gray, "threshold", True, float(threshold))
@@ -283,8 +394,8 @@ def render(path: str, method: str, gamma: float, threshold: int = DEFAULT_THRESH
 
 
 def make_burn(path: str, method: str, gamma: float, threshold: int = DEFAULT_THRESHOLD,
-              rotate: int = 0, width: int = DEFAULT_WIDTH, adjust=(0, 0.0, 0.0)) -> np.ndarray:
-    return render(path, method, gamma, threshold, rotate, width, adjust)[1]
+              rotate: int = 0, width: int = DEFAULT_WIDTH, adjust=(0, 0.0, 0.0), crop=None) -> np.ndarray:
+    return render(path, method, gamma, threshold, rotate, width, adjust, crop)[1]
 
 
 def port_sort_key(port):
@@ -334,6 +445,264 @@ class Tooltip:
             self.window = None
 
 
+class CropDialog:
+    """Finestra modale di ritaglio della foto in anteprima, mostrata con la sua rotazione attuale.
+
+    Trascina per selezionare, trascina dentro per spostare, sui bordi o sugli angoli per
+    ridimensionare; proporzioni libere o fisse. Alla conferma chiama app.apply_crop con il
+    rettangolo in frazioni 0–1 delle coordinate originali (None = foto intera)."""
+
+    HANDLE = 10                  # distanza in pixel entro cui un bordo/angolo si afferra
+    MIN_SEL = 12                 # lato minimo della selezione, in pixel sullo schermo
+
+    def __init__(self, app, path: str):
+        self.app, self.path, self.done = app, path, False
+        self.deg = app.rot.get(path, 0)
+        with Image.open(path) as img:
+            img = ImageOps.exif_transpose(img)
+            if img.mode in ("RGBA", "LA", "PA") or (img.mode == "P" and "transparency" in img.info):
+                img = img.convert("RGBA")
+                img = Image.alpha_composite(Image.new("RGBA", img.size, (255, 255, 255, 255)), img)
+            if img.mode != "RGB":
+                img = img.convert("RGB")
+            if self.deg:  # rotazione in senso orario, come nell'anteprima
+                img = img.transpose({90: Image.Transpose.ROTATE_270, 180: Image.Transpose.ROTATE_180,
+                                     270: Image.Transpose.ROTATE_90}[self.deg])
+            self.full_size = img.size
+            max_w = max(320, min(1050, app.root.winfo_screenwidth() - 80))
+            max_h = max(240, min(720, app.root.winfo_screenheight() - 240))
+            scale = min(max_w / img.width, max_h / img.height)
+            disp = (max(1, round(img.width * scale)), max(1, round(img.height * scale)))
+            resample = Image.Resampling.NEAREST if scale > 1 else Image.Resampling.LANCZOS
+            self.disp_size = disp
+            self.photo = ImageTk.PhotoImage(img.resize(disp, resample))
+        crop = app.crop.get(path)
+        frac = rotate_rect(crop, self.deg) if crop else (0.0, 0.0, 1.0, 1.0)
+        self.sel = [frac[0] * disp[0], frac[1] * disp[1], frac[2] * disp[0], frac[3] * disp[1]]
+        self.aspect = self._matching_aspect()
+        self.drag = None
+        self._build()
+        self._draw()
+
+    def _matching_aspect(self):
+        """Se il ritaglio esistente ha gia' una delle proporzioni proposte, la preseleziona."""
+        w, h = self.sel[2] - self.sel[0], self.sel[3] - self.sel[1]
+        if h <= 0 or (w >= self.disp_size[0] - 1 and h >= self.disp_size[1] - 1):
+            return None
+        for _label, ratio in CROP_ASPECTS:
+            if ratio and abs(w / h / ratio - 1) < 0.01:
+                return ratio
+        return None
+
+    def _build(self):
+        app, t = self.app, self.app.t
+        top = self.top = tk.Toplevel(app.root)
+        top.title(t("crop_title", name=os.path.basename(self.path)))
+        top.transient(app.root)
+        top.resizable(False, False)
+        frame = ttk.Frame(top, padding=10)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text=t("crop_hint"), wraplength=self.disp_size[0], justify="left").pack(
+            anchor="w", pady=(0, 6))
+        self.canvas = tk.Canvas(frame, width=self.disp_size[0], height=self.disp_size[1],
+                                highlightthickness=1, highlightbackground="#888888", cursor="crosshair",
+                                takefocus=True)
+        self.canvas.pack()
+        self.canvas.create_image(0, 0, anchor="nw", image=self.photo)
+        bar = ttk.Frame(frame)
+        bar.pack(fill="x", pady=(8, 0))
+        ttk.Label(bar, text=t("crop_aspect")).pack(side="left")
+        self.aspect_box = ttk.Combobox(bar, state="readonly", width=9,
+                                       values=[t(label) if label == "crop_free" else label
+                                               for label, _r in CROP_ASPECTS])
+        self.aspect_box.current([r for _l, r in CROP_ASPECTS].index(self.aspect))
+        self.aspect_box.pack(side="left", padx=(4, 10))
+        self.aspect_box.bind("<<ComboboxSelected>>", self.on_aspect)
+        self.info = tk.StringVar()
+        ttk.Label(bar, textvariable=self.info).pack(side="left")
+        ttk.Button(bar, text=t("crop_apply"), command=self.apply).pack(side="right")
+        ttk.Button(bar, text=t("cancel"), command=self.close).pack(side="right", padx=(0, 6))
+        ttk.Button(bar, text=t("crop_all"), command=self.select_all).pack(side="right", padx=(0, 6))
+        self.canvas.bind("<ButtonPress-1>", self.on_press)
+        self.canvas.bind("<B1-Motion>", self.on_drag)
+        self.canvas.bind("<ButtonRelease-1>", lambda _e: setattr(self, "drag", None))
+        self.canvas.bind("<Double-Button-1>", lambda _e: self.apply())
+        for key, dx, dy in (("<Left>", -1, 0), ("<Right>", 1, 0), ("<Up>", 0, -1), ("<Down>", 0, 1)):
+            self.canvas.bind(key, lambda e, dx=dx, dy=dy: self.nudge(dx, dy, 10 if e.state & 0x1 else 1))
+        top.bind("<Return>", lambda _e: self.apply())
+        top.bind("<Escape>", lambda _e: self.close())
+        top.protocol("WM_DELETE_WINDOW", self.close)
+        top.grab_set()
+        self.canvas.focus_set()
+
+    # ---------- selezione ----------
+    def _clamp_point(self, x, y):
+        return (max(0.0, min(float(self.disp_size[0]), x)), max(0.0, min(float(self.disp_size[1]), y)))
+
+    def _draw(self):
+        c, (dw, dh) = self.canvas, self.disp_size
+        x0, y0, x1, y1 = self.sel
+        c.delete("sel")
+        for rect in ((0, 0, dw, y0), (0, y1, dw, dh), (0, y0, x0, y1), (x1, y0, dw, y1)):
+            if rect[2] > rect[0] and rect[3] > rect[1]:
+                c.create_rectangle(*rect, fill="black", stipple="gray50", outline="", tags="sel")
+        for f in (1 / 3, 2 / 3):  # griglia dei terzi
+            c.create_line(x0 + (x1 - x0) * f, y0, x0 + (x1 - x0) * f, y1, fill="white", dash=(2, 3), tags="sel")
+            c.create_line(x0, y0 + (y1 - y0) * f, x1, y0 + (y1 - y0) * f, fill="white", dash=(2, 3), tags="sel")
+        c.create_rectangle(x0, y0, x1, y1, outline="black", width=3, tags="sel")
+        c.create_rectangle(x0, y0, x1, y1, outline="white", width=1, tags="sel")
+        for hx, hy in ((x0, y0), ((x0 + x1) / 2, y0), (x1, y0), (x0, (y0 + y1) / 2),
+                       (x1, (y0 + y1) / 2), (x0, y1), ((x0 + x1) / 2, y1), (x1, y1)):
+            c.create_rectangle(hx - 4, hy - 4, hx + 4, hy + 4, fill="white", outline="black", tags="sel")
+        fw, fh = self.full_size
+        self.info.set(self.app.t("crop_info", w=round((x1 - x0) / dw * fw), h=round((y1 - y0) / dh * fh),
+                                 p=(x1 - x0) * (y1 - y0) / (dw * dh) * 100))
+
+    def on_press(self, event):
+        self.canvas.focus_set()
+        x, y = self._clamp_point(event.x, event.y)
+        x0, y0, x1, y1 = self.sel
+        hx = -1 if abs(x - x0) <= self.HANDLE else (1 if abs(x - x1) <= self.HANDLE else 0)
+        hy = -1 if abs(y - y0) <= self.HANDLE else (1 if abs(y - y1) <= self.HANDLE else 0)
+        inside = x0 - self.HANDLE <= x <= x1 + self.HANDLE and y0 - self.HANDLE <= y <= y1 + self.HANDLE
+        full = x1 - x0 >= self.disp_size[0] - 1 and y1 - y0 >= self.disp_size[1] - 1
+        if inside and (hx or hy):
+            self.drag = ("resize", hx, hy)
+        elif x0 < x < x1 and y0 < y < y1 and not full:
+            self.drag = ("move", x - x0, y - y0)
+        # con la selezione a foto intera non c'e' un "fuori": trascinare dentro inizia una nuova selezione
+        else:
+            self.drag = ("new", x, y)
+            self.sel = [x, y, x, y]
+            self._draw()
+
+    def _from_fixed(self, fx, fy, px, py):
+        """Rettangolo con un angolo fisso (fx, fy) e l'opposto verso (px, py), rispettando le proporzioni."""
+        dw, dh = self.disp_size
+        w, h = abs(px - fx), abs(py - fy)
+        if self.aspect:
+            h = w / self.aspect
+            if h > (dh - fy if py >= fy else fy):
+                h = dh - fy if py >= fy else fy
+                w = h * self.aspect
+            if w > (dw - fx if px >= fx else fx):
+                w = dw - fx if px >= fx else fx
+                h = w / self.aspect
+        w, h = max(w, self.MIN_SEL), max(h, self.MIN_SEL)
+        x1 = fx + w if px >= fx else fx - w
+        y1 = fy + h if py >= fy else fy - h
+        return [min(fx, x1), min(fy, y1), max(fx, x1), max(fy, y1)]
+
+    def on_drag(self, event):
+        if not self.drag:
+            return
+        x, y = self._clamp_point(event.x, event.y)
+        dw, dh = self.disp_size
+        kind = self.drag[0]
+        if kind == "move":
+            w, h = self.sel[2] - self.sel[0], self.sel[3] - self.sel[1]
+            x0 = max(0.0, min(dw - w, x - self.drag[1]))
+            y0 = max(0.0, min(dh - h, y - self.drag[2]))
+            self.sel = [x0, y0, x0 + w, y0 + h]
+        elif kind == "new":
+            self.sel = self._from_fixed(self.drag[1], self.drag[2], x, y)
+        else:  # resize: hx/hy dicono quale bordo si muove (-1 sinistro/alto, 1 destro/basso, 0 fermo)
+            _k, hx, hy = self.drag
+            x0, y0, x1, y1 = self.sel
+            if hx and hy:
+                self.sel = self._from_fixed(x1 if hx < 0 else x0, y1 if hy < 0 else y0, x, y)
+            elif hx:
+                if hx < 0:
+                    x0 = min(x, x1 - self.MIN_SEL)
+                else:
+                    x1 = max(x, x0 + self.MIN_SEL)
+                if self.aspect:  # l'altezza segue, centrata e dentro la foto
+                    h = min(dh, (x1 - x0) / self.aspect)
+                    cy = (y0 + y1) / 2
+                    y0 = max(0.0, min(dh - h, cy - h / 2))
+                    y1 = y0 + h
+                    if h >= dh:
+                        w = dh * self.aspect
+                        if hx < 0:
+                            x0 = x1 - w
+                        else:
+                            x1 = x0 + w
+                self.sel = [x0, y0, x1, y1]
+            elif hy:
+                if hy < 0:
+                    y0 = min(y, y1 - self.MIN_SEL)
+                else:
+                    y1 = max(y, y0 + self.MIN_SEL)
+                if self.aspect:
+                    w = min(dw, (y1 - y0) * self.aspect)
+                    cx = (x0 + x1) / 2
+                    x0 = max(0.0, min(dw - w, cx - w / 2))
+                    x1 = x0 + w
+                    if w >= dw:
+                        h = dw / self.aspect
+                        if hy < 0:
+                            y0 = y1 - h
+                        else:
+                            y1 = y0 + h
+                self.sel = [x0, y0, x1, y1]
+        # dentro i bordi, con lato minimo (l'angolo fisso non si sposta)
+        self.sel[0] = max(0.0, min(self.sel[0], dw - self.MIN_SEL))
+        self.sel[1] = max(0.0, min(self.sel[1], dh - self.MIN_SEL))
+        self.sel[2] = max(self.sel[0] + self.MIN_SEL, min(self.sel[2], float(dw)))
+        self.sel[3] = max(self.sel[1] + self.MIN_SEL, min(self.sel[3], float(dh)))
+        self._draw()
+
+    def nudge(self, dx, dy, step):
+        dw, dh = self.disp_size
+        w, h = self.sel[2] - self.sel[0], self.sel[3] - self.sel[1]
+        x0 = max(0.0, min(dw - w, self.sel[0] + dx * step))
+        y0 = max(0.0, min(dh - h, self.sel[1] + dy * step))
+        self.sel = [x0, y0, x0 + w, y0 + h]
+        self._draw()
+        return "break"
+
+    def on_aspect(self, _event=None):
+        self.aspect = CROP_ASPECTS[self.aspect_box.current()][1]
+        if self.aspect:  # adatta la selezione attuale, tenendo il centro
+            dw, dh = self.disp_size
+            x0, y0, x1, y1 = self.sel
+            w, h = x1 - x0, y1 - y0
+            if w / h > self.aspect:
+                w = h * self.aspect
+            else:
+                h = w / self.aspect
+            cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+            x0 = max(0.0, min(dw - w, cx - w / 2))
+            y0 = max(0.0, min(dh - h, cy - h / 2))
+            self.sel = [x0, y0, x0 + w, y0 + h]
+            self._draw()
+        self.canvas.focus_set()
+
+    def select_all(self):
+        self.aspect = None
+        self.aspect_box.current(0)
+        self.sel = [0.0, 0.0, float(self.disp_size[0]), float(self.disp_size[1])]
+        self._draw()
+
+    def close(self):
+        if not self.done:
+            self.done = True
+            self.top.grab_release()
+            self.top.destroy()
+
+    def apply(self):
+        if self.done:
+            return
+        dw, dh = self.disp_size
+        frac = (self.sel[0] / dw, self.sel[1] / dh, self.sel[2] / dw, self.sel[3] / dh)
+        if frac[2] - frac[0] > 0.995 and frac[3] - frac[1] > 0.995:
+            crop = None  # praticamente tutta la foto: nessun ritaglio
+        else:
+            crop = tuple(round(max(0.0, min(1.0, v)), 4) for v in rotate_rect(frac, -self.deg))
+        self.close()
+        self.app.apply_crop(self.path, crop)
+
+
 class App:
     def __init__(self, root: tk.Tk):
         self.root = root
@@ -347,6 +716,9 @@ class App:
         self.lang = lang if lang in LANGS else detect_language()
         self.paths = []
         self.rot = {}                # percorso -> rotazione in gradi (senso orario)
+        self.crop = {}               # percorso -> ritaglio (sinistra, alto, destra, basso) in frazioni 0–1
+        self.undo_stack = []         # istantanee (percorsi, rotazioni, ritagli, anteprima) prima di ogni modifica
+        self.redo_stack = []
         self.preview_index = None    # foto mostrata nell'anteprima (indipendente dalla selezione)
         self.preview_name = None
         self.dnd = TkinterDnD is not None and hasattr(root, "drop_target_register")
@@ -374,6 +746,9 @@ class App:
         except (TypeError, ValueError):
             self.last_width = DEFAULT_WIDTH
         self._build()
+        root.bind("<Control-z>", lambda _e: self.undo())
+        root.bind("<Control-Z>", lambda _e: self.redo())
+        root.bind("<Control-y>", lambda _e: self.redo())
         self.setup_dnd()
         self.retranslate()
         self.refresh_ports()
@@ -402,6 +777,10 @@ class App:
         self.add_btn.configure(text=t("add"))
         self.remove_btn.configure(text=t("remove"))
         self.clear_btn.configure(text=t("clear"))
+        self.crop_btn.configure(text=t("crop"))
+        self.undo_btn.configure(text=t("undo"))
+        self.redo_btn.configure(text=t("redo"))
+        self.refresh_all_labels()
         self.nb.tab(self.tab_image, text=t("tab_image"))
         self.nb.tab(self.tab_printer, text=t("tab_printer"))
         self.dither_title.configure(text=t("dither"))
@@ -486,10 +865,21 @@ class App:
         row2.pack(fill="x", pady=(6, 0))
         rot_left = ttk.Button(row2, text="↺ 90°", width=8, command=lambda: self.rotate(-90))
         rot_right = ttk.Button(row2, text="↻ 90°", width=8, command=lambda: self.rotate(90))
+        self.crop_btn = ttk.Button(row2, command=self.open_crop)
         rot_left.pack(side="left")
         rot_right.pack(side="left", padx=4)
+        self.crop_btn.pack(side="left", fill="x", expand=True)
         for b in (rot_left, rot_right):
             Tooltip(b, self.tip("tip_rotate"))
+        Tooltip(self.crop_btn, self.tip("tip_crop"))
+        row3 = ttk.Frame(self.photos_frame)
+        row3.pack(fill="x", pady=(6, 0))
+        self.undo_btn = ttk.Button(row3, command=self.undo)
+        self.redo_btn = ttk.Button(row3, command=self.redo)
+        self.undo_btn.pack(side="left", fill="x", expand=True)
+        self.redo_btn.pack(side="left", fill="x", expand=True, padx=(4, 0))
+        Tooltip(self.undo_btn, self.tip("tip_undo"))
+        Tooltip(self.redo_btn, self.tip("tip_redo"))
 
         # Schede: Immagine / Stampante
         self.nb = ttk.Notebook(left)
@@ -705,7 +1095,8 @@ class App:
     # ---------- elenco foto ----------
     def label_for(self, path: str) -> str:
         deg = self.rot.get(path, 0)
-        return os.path.basename(path) + (f"   [{deg}°]" if deg else "")
+        marks = ([f"{deg}°"] if deg else []) + ([self.t("cropped")] if path in self.crop else [])
+        return os.path.basename(path) + (f"   [{', '.join(marks)}]" if marks else "")
 
     def refresh_label(self, i: int):
         selected = i in self.listbox.curselection()
@@ -714,7 +1105,24 @@ class App:
         if selected:
             self.listbox.selection_set(i)
 
+    def refresh_all_labels(self):
+        """Riscrive le etichette dell'elenco (per esempio al cambio di lingua), tenendo la selezione."""
+        selected = list(self.listbox.curselection())
+        self.listbox.delete(0, "end")
+        for path in self.paths:
+            self.listbox.insert("end", self.label_for(path))
+        for i in selected:
+            self.listbox.selection_set(i)
+        if self.preview_index is not None and self.paths:
+            self.listbox.selection_anchor(min(self.preview_index, len(self.paths) - 1))
+
+    def update_edit_buttons(self):
+        self.crop_btn.configure(state="normal" if self.paths else "disabled")
+        self.undo_btn.configure(state="normal" if self.undo_stack else "disabled")
+        self.redo_btn.configure(state="normal" if self.redo_stack else "disabled")
+
     def update_print_label(self):
+        self.update_edit_buttons()
         n = len(self.listbox.curselection()) or len(self.paths)
         self.print_btn.configure(text=self.t("print") if n == 0 else
                                  (self.t("print_1") if n == 1 else self.t("print_n", n=n)))
@@ -768,12 +1176,16 @@ class App:
                 found += [os.path.join(f, n) for n in sorted(os.listdir(f)) if n.lower().endswith(IMAGE_EXTS)]
             elif os.path.isfile(f) and (not only_images or f.lower().endswith(IMAGE_EXTS)):
                 found.append(f)
-        added = 0
+        new = []
         for f in found:
-            if f not in self.paths:
-                self.paths.append(f)
-                self.listbox.insert("end", self.label_for(f))
-                added += 1
+            if f not in self.paths and f not in new:
+                new.append(f)
+        if new:
+            self._push_undo()
+        for f in new:
+            self.paths.append(f)
+            self.listbox.insert("end", self.label_for(f))
+        added = len(new)
         if self.preview_index is None and self.paths:
             self.listbox.selection_set(0)
             self.set_preview_index(0)
@@ -786,9 +1198,11 @@ class App:
         sel = list(self.listbox.curselection())
         if not sel:
             return
+        self._push_undo()
         for i in reversed(sel):
             self.listbox.delete(i)
             self.rot.pop(self.paths[i], None)
+            self.crop.pop(self.paths[i], None)
             del self.paths[i]
         if not self.paths:
             self.preview_index = None
@@ -804,9 +1218,13 @@ class App:
         self.schedule_preview()
 
     def clear_photos(self):
+        if not self.paths:
+            return
+        self._push_undo()
         self.listbox.delete(0, "end")
         self.paths.clear()
         self.rot.clear()
+        self.crop.clear()
         self.preview_index = None
         self.update_print_label()
         self.schedule_preview()
@@ -818,6 +1236,7 @@ class App:
             targets = [self.preview_index]
         if not targets:
             return
+        self._push_undo()
         for i in targets:
             path = self.paths[i]
             self.rot[path] = (self.rot.get(path, 0) + delta) % 360
@@ -826,6 +1245,74 @@ class App:
             self.listbox.selection_anchor(self.preview_index)
         if self.preview_index in targets:
             self.schedule_preview()
+
+    # ---------- ritaglio e undo/redo ----------
+    def open_crop(self):
+        path = self.current_path()
+        if path is None:
+            messagebox.showinfo(APP_NAME, self.t("need_photo"))
+            return
+        try:
+            CropDialog(self, path)
+        except Exception as e:  # file non leggibile, ecc.
+            messagebox.showerror(APP_NAME, self.t("crop_error", msg=e))
+
+    def apply_crop(self, path: str, crop):
+        """Applica (o rimuove, con crop=None) il ritaglio di una foto; annullabile con Undo."""
+        if self.crop.get(path) == crop:
+            return
+        self._push_undo()
+        if crop is None:
+            self.crop.pop(path, None)
+            self.set_status("crop_removed", name=os.path.basename(path))
+        else:
+            self.crop[path] = crop
+            self.set_status("crop_done", name=os.path.basename(path))
+        if path in self.paths:
+            self.refresh_label(self.paths.index(path))
+        self.update_edit_buttons()
+        if path == self.current_path():
+            self.schedule_preview()
+
+    def _snapshot(self):
+        return (list(self.paths), dict(self.rot), dict(self.crop), self.preview_index)
+
+    def _push_undo(self):
+        """Memorizza lo stato prima di una modifica all'elenco o a una foto (ritaglio, rotazione…)."""
+        self.undo_stack.append(self._snapshot())
+        del self.undo_stack[:-UNDO_LIMIT]
+        self.redo_stack.clear()
+        self.update_edit_buttons()
+
+    def _restore(self, snapshot):
+        self.paths, self.rot, self.crop, self.preview_index = (
+            list(snapshot[0]), dict(snapshot[1]), dict(snapshot[2]), snapshot[3])
+        if self.preview_index is not None and not (0 <= self.preview_index < len(self.paths)):
+            self.preview_index = len(self.paths) - 1 if self.paths else None
+        self.listbox.delete(0, "end")
+        for path in self.paths:
+            self.listbox.insert("end", self.label_for(path))
+        if self.preview_index is not None:
+            self.listbox.selection_set(self.preview_index)
+            self.set_preview_index(self.preview_index)
+        self.update_print_label()
+        self.schedule_preview()
+
+    def undo(self):
+        if not self.undo_stack:
+            return
+        self.redo_stack.append(self._snapshot())
+        self._restore(self.undo_stack.pop())
+        self.update_edit_buttons()
+        self.set_status("undo_done")
+
+    def redo(self):
+        if not self.redo_stack:
+            return
+        self.undo_stack.append(self._snapshot())
+        self._restore(self.redo_stack.pop())
+        self.update_edit_buttons()
+        self.set_status("redo_done")
 
     # ---------- anteprima ----------
     def schedule_preview(self):
@@ -854,11 +1341,11 @@ class App:
             self.set_status("calc_preview")
         method, gamma = self.method_id, round(self.gamma_var.get(), 2)
         thr, rot, width = int(round(self.thr_var.get())), self.rot.get(path, 0), self.get_width()
-        adjust = self.get_adjust()
+        adjust, crop = self.get_adjust(), self.crop.get(path)
 
         def job():
             try:
-                gray, burn = render(path, method, gamma, thr, rot, width, adjust)
+                gray, burn = render(path, method, gamma, thr, rot, width, adjust, crop)
                 gray = np.clip(gray, 0, 255).astype(np.uint8)
                 self.q.put(("preview", seq, os.path.basename(path), gray, burn))
             except Exception as e:  # file non leggibile, ecc.
@@ -951,8 +1438,10 @@ class App:
         paths = [self.paths[i] for i in sel] if sel else list(self.paths)
         method, gamma = self.method_id, round(self.gamma_var.get(), 2)
         thr, width, rot, adjust = int(round(self.thr_var.get())), self.get_width(), dict(self.rot), self.get_adjust()
+        crops = dict(self.crop)
         jobs = [(os.path.basename(p),
-                 lambda p=p: make_burn(p, method, gamma, thr, rot.get(p, 0), width, adjust)) for p in paths]
+                 lambda p=p: make_burn(p, method, gamma, thr, rot.get(p, 0), width, adjust,
+                                       crops.get(p))) for p in paths]
         self.start_jobs(jobs)
 
     def start_ruler(self):
@@ -1099,6 +1588,7 @@ class App:
                              sharpen=int(round(self.sharp_var.get())), clarity=round(self.clar_var.get(), 2),
                              autocontrast=round(self.auto_var.get(), 1), compare=bool(self.compare_var.get()))
         save_settings(self.settings)
+        cleanup_crop_cache()
         self.root.destroy()
 
 
